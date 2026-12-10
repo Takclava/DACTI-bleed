@@ -102,7 +102,10 @@ namespace dacti::config {
 
 			return node.as_boolean()->get();
 		} else {
-			static_assert(false, "Unsupported type");
+			static_assert(
+				is_vec_v<T>,
+				"Unsupported type: vector trait check"
+			);
 		}
 
 	}
