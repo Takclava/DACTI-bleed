@@ -1,12 +1,15 @@
 #pragma once
 #include "core/types.hpp"
 #include "scene/common.hpp"
+#include <algorithm>
+#include <cmath>
 #include <chrono>
 #include <cstddef>
 #include <numbers>
 #include <omp.h>
 #include <span>
 #include <unordered_set>
+#include <fstream>
 
 #include <integrator/quadtree_domain.hpp>
 
@@ -44,6 +47,8 @@ namespace dacti::integrator {
 		}
 	};
 
+
+
 	template<typename Model, typename Scene, typename Limiter, typename ErrorEstimator>
 	struct quadtree_integrator_impl {
 		// setup
@@ -63,6 +68,64 @@ namespace dacti::integrator {
 		using grad_t = model::grad_t<Model>;
 		using vecn_t = linalg::vec<scalar_t, NumDims>;
 		using node_t = typename _internal::quadtree_domain<Model, Scene>::node;
+
+		using boundary_type_t = typename scene::boundary_t<Model>::Type;
+
+		struct boundary_flux_accumulator {
+			static constexpr size_t type_count = 9;
+			std::array<flux_t, type_count> by_type;
+
+			boundary_flux_accumulator() {
+				reset();
+			}
+
+			static size_t index(boundary_type_t type) {
+				switch (type) {
+					case boundary_type_t::zeroGradient: return 0;
+					case boundary_type_t::wall:         return 1;
+					case boundary_type_t::freeslip:     return 2;
+					case boundary_type_t::noslip:       return 3;
+					case boundary_type_t::bleed:        return 4;
+					case boundary_type_t::inflow:        return 5;
+					case boundary_type_t::outflow:       return 6;
+					case boundary_type_t::dirichlet:     return 7;
+					case boundary_type_t::neumann:       return 8;
+					default:
+						throw std::runtime_error("Unknown boundary type in flux accumulator");
+				}
+			}
+
+			void reset() {
+				for (auto& flux : by_type) {
+					flux = flux_t::Zero();
+				}
+			}
+
+			void add(boundary_type_t type, const flux_t& flux) {
+				by_type[index(type)] += flux;
+			}
+
+			const flux_t& get(boundary_type_t type) const {
+				return by_type[index(type)];
+			}
+
+			flux_t total() const {
+				flux_t result = flux_t::Zero();
+				for (const auto& flux : by_type) {
+					result += flux;
+				}
+				return result;
+			}
+
+			boundary_flux_accumulator& operator+=(const boundary_flux_accumulator& other) {
+				for (size_t i = 0; i < type_count; ++i) {
+					by_type[i] += other.by_type[i];
+				}
+				return *this;
+			}
+		};
+
+		boundary_flux_accumulator boundary_fluxes;
 
 		// ACTI settings
 		static constexpr int MAX_LEVEL = 16;
@@ -682,8 +745,43 @@ namespace dacti::integrator {
 
 			scene::domain_info<Model> domain_info = scene.get_domain_info();
 
+			for (size_t node_index : acti_clusters[acti_level]) {
+				const auto& node = domain.tree[node_index];
+				for (int dim = 0; dim < NumDims; ++dim) {
+					for (int dir = 0; dir < 2; ++dir) {
+						const auto& boundary = node.boundaries.get(dim, dir);
+						if (!boundary) {
+							continue;
+						}
+
+						switch (boundary->type) {
+							case scene::boundary_t<Model>::Type::zeroGradient:
+							case scene::boundary_t<Model>::Type::wall:
+							case scene::boundary_t<Model>::Type::freeslip:
+							case scene::boundary_t<Model>::Type::noslip:
+							case scene::boundary_t<Model>::Type::bleed:
+							case scene::boundary_t<Model>::Type::inflow:
+							case scene::boundary_t<Model>::Type::outflow:
+							case scene::boundary_t<Model>::Type::dirichlet:
+								break;
+							case scene::boundary_t<Model>::Type::neumann:
+								throw std::runtime_error("Neumann boundary type is not implemented");
+							default:
+								throw std::runtime_error("Unknown boundary type before flux computation");
+						}
+					}
+				}
+			}
+			
+			const int nthreads = omp_get_max_threads();
+
+			std::vector<boundary_flux_accumulator> thread_fluxes(nthreads);
+
 #pragma omp parallel for LOOP_SCHEDULE
 			for (size_t i_ind = 0; i_ind < acti_clusters[acti_level].size(); i_ind++) {
+
+				const int tid = omp_get_thread_num();
+				auto& local_fluxes = thread_fluxes[tid];
 
 				size_t node_index = acti_clusters[acti_level][i_ind];
 
@@ -717,9 +815,13 @@ namespace dacti::integrator {
 						*/
 						if (neighbor_index == 0) {
 							assert(node.boundaries.get(dim, dir).has_value());
+							
+							auto& boundary = *node.boundaries.get(dim, dir);
+							const flux_t flux = boundary.boundary_flux(node.cell, face);
 
-							flux_t flux = (*node.boundaries.get(dim, dir)).boundary_flux(node.cell, face);
 							node.flux.fetch_add(-flux);
+							local_fluxes.add(boundary.type, flux);
+
 						} else {
 							auto &neighbor = domain.tree[neighbor_index];
 
@@ -762,6 +864,13 @@ namespace dacti::integrator {
 					}// loop dirs
 				}    // loop dims
 			}        // loop cells
+
+			// Reduce thread-local boundary fluxes into the global accumulator.
+
+            for (const auto& local : thread_fluxes) {
+                boundary_fluxes += local;
+            }
+			
 		}
 
 		/* Cell Update
@@ -1228,6 +1337,59 @@ namespace dacti::integrator {
 
 
 			global_step_start_time = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+			boundary_fluxes.reset();
+
+			struct domain_totals_t {
+				scalar_t mass = 0.0;
+				scalar_t total_energy = 0.0;
+				vecn_t momentum = vecn_t::Zero();
+			};
+
+			auto compute_domain_totals = [&]() {
+				domain_totals_t totals;
+
+				for (const auto& node : domain.tree) {
+					if (!node.is_leaf || !node.is_active || node.is_garbage) {
+						continue;
+					}
+
+					const auto& u = node.cell.u;
+					scalar_t volume = 1.0;
+					for (size_t d = 0; d < NumDims; ++d) {
+						volume *= node.cell.size;
+					}
+
+					totals.mass += u[0] * volume;
+					totals.total_energy += u[Model::ip] * volume;
+
+					for (size_t d = 0; d < NumDims; ++d) {
+						const scalar_t momentum = u[Model::iu + d];
+						totals.momentum[d] += momentum * volume;
+					}
+				}
+
+				return totals;
+			};
+
+			const auto totals_before = compute_domain_totals();
+			const auto filename = fmt::format(
+				"cases/out/{}_conservation.txt",
+				scene.get_simulation_name());
+
+			const auto mode = std::ios::out
+				| (n_global_steps == 0 ? std::ios::trunc : std::ios::app);
+
+			std::ofstream flux_file(filename, mode);
+			if (!flux_file.is_open()) {
+				spdlog::error("Could not open conservation.txt");
+			}
+			const auto boundary_flux_filename = fmt::format(
+				"cases/out/{}_fluxes.txt",
+				scene.get_simulation_name());
+			std::ofstream boundary_flux_file(boundary_flux_filename, mode);
+			if (!boundary_flux_file.is_open()) {
+				spdlog::error("Could not open {}", boundary_flux_filename);
+			}
 
 			/*
 				Loops through ACTI levels in the correct order. e.g. for MAX_LEVEL = 3, the order is 2,2,1,2,2,1,0
@@ -1257,6 +1419,7 @@ namespace dacti::integrator {
 						cell_update(acti_level, signal, force_break);
 
 						if (force_break) {
+							spdlog::critical("EARLY RETURN: force_break = true");
 							return global_dt;
 						}
 
@@ -1285,7 +1448,180 @@ namespace dacti::integrator {
 			scalar_t duration = (end_time - global_step_start_time) / 1000.0;
 			runtime_duration += duration;
 
+			// Print accumulated boundary fluxes
+			const auto total = boundary_fluxes.total();
+
+			/*spdlog::info("Boundary fluxes over global timestep:");
+			spdlog::info("  Inflow:       [{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::inflow)[0],
+									boundary_fluxes.get(boundary_type_t::inflow)[1],
+									boundary_fluxes.get(boundary_type_t::inflow)[2],
+									boundary_fluxes.get(boundary_type_t::inflow)[3]);
+			spdlog::info("  Outflow:      [{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::outflow)[0],
+									boundary_fluxes.get(boundary_type_t::outflow)[1],
+									boundary_fluxes.get(boundary_type_t::outflow)[2],
+									boundary_fluxes.get(boundary_type_t::outflow)[3]);
+			spdlog::info("  Bleed:        [{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::bleed)[0],
+									boundary_fluxes.get(boundary_type_t::bleed)[1],
+									boundary_fluxes.get(boundary_type_t::bleed)[2],
+									boundary_fluxes.get(boundary_type_t::bleed)[3]);
+			spdlog::info("  Freeslip:     [{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::freeslip)[0],
+									boundary_fluxes.get(boundary_type_t::freeslip)[1],
+									boundary_fluxes.get(boundary_type_t::freeslip)[2],
+									boundary_fluxes.get(boundary_type_t::freeslip)[3]);
+			spdlog::info("  No-slip:      [{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::noslip)[0],
+									boundary_fluxes.get(boundary_type_t::noslip)[1],
+									boundary_fluxes.get(boundary_type_t::noslip)[2],
+									boundary_fluxes.get(boundary_type_t::noslip)[3]);
+			spdlog::info("  Zero-gradient:[{}, {}, {}, {}]",
+									boundary_fluxes.get(boundary_type_t::zeroGradient)[0],
+									boundary_fluxes.get(boundary_type_t::zeroGradient)[1],
+									boundary_fluxes.get(boundary_type_t::zeroGradient)[2],
+									boundary_fluxes.get(boundary_type_t::zeroGradient)[3]);
+			spdlog::info("  Total:        [{}, {}, {}, {}]",
+									total[0],
+									total[1],
+									total[2],
+									total[3]);*/
+
+			if (boundary_flux_file.is_open()) {
+				boundary_flux_file << "Boundary fluxes over global timestep "
+					<< n_global_steps << ":\n";
+				boundary_flux_file << "  Inflow:       ["
+					<< boundary_fluxes.get(boundary_type_t::inflow)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::inflow)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::inflow)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::inflow)[3] << "]\n";
+				boundary_flux_file << "  Outflow:      ["
+					<< boundary_fluxes.get(boundary_type_t::outflow)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::outflow)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::outflow)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::outflow)[3] << "]\n";
+				boundary_flux_file << "  Bleed:        ["
+					<< boundary_fluxes.get(boundary_type_t::bleed)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::bleed)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::bleed)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::bleed)[3] << "]\n";
+				boundary_flux_file << "  Freeslip:     ["
+					<< boundary_fluxes.get(boundary_type_t::freeslip)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::freeslip)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::freeslip)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::freeslip)[3] << "]\n";
+				boundary_flux_file << "  No-slip:      ["
+					<< boundary_fluxes.get(boundary_type_t::noslip)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::noslip)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::noslip)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::noslip)[3] << "]\n";
+				boundary_flux_file << "  Zero-gradient:["
+					<< boundary_fluxes.get(boundary_type_t::zeroGradient)[0] << ", "
+					<< boundary_fluxes.get(boundary_type_t::zeroGradient)[1] << ", "
+					<< boundary_fluxes.get(boundary_type_t::zeroGradient)[2] << ", "
+					<< boundary_fluxes.get(boundary_type_t::zeroGradient)[3] << "]\n";
+				boundary_flux_file << "  Total:        ["
+					<< total[0] << ", "
+					<< total[1] << ", "
+					<< total[2] << ", "
+					<< total[3] << "]\n"
+					<< "----------------------------------------\n";
+				boundary_flux_file.flush();
+				if (!boundary_flux_file) {
+					spdlog::error("Failed writing boundary fluxes to {}",
+						boundary_flux_filename);
+				}
+			}
+
 			//fmt::print("\n---------------------------------------- \n");
+
+			if (flux_file.is_open()) {
+
+				const auto totals_after = compute_domain_totals();
+				
+				const auto net_boundary_flux = boundary_fluxes.total();
+
+				const scalar_t mass_residual =
+					totals_after.mass - totals_before.mass + net_boundary_flux[0];
+
+				const scalar_t total_energy_residual =
+					totals_after.total_energy - totals_before.total_energy
+					+ net_boundary_flux[Model::ip];
+
+				auto relative_balance_error = [](scalar_t residual,
+				                                 scalar_t before,
+				                                 scalar_t after,
+				                                 scalar_t boundary_flux) {
+					const scalar_t scale = std::max({
+						std::abs(after - before),
+						std::abs(boundary_flux)
+					});
+					return scale == 0.0 ? 0.0 : std::abs(residual) / scale;
+				};
+
+				scalar_t overall_conservation_error = std::max(
+					relative_balance_error(mass_residual, totals_before.mass,
+					                       totals_after.mass, net_boundary_flux[0]),
+					relative_balance_error(total_energy_residual,
+					                       totals_before.total_energy,
+					                       totals_after.total_energy,
+					                       net_boundary_flux[Model::ip]));
+
+				for (size_t d = 0; d < NumDims; ++d) {
+					const scalar_t momentum_residual =
+						totals_after.momentum[d] - totals_before.momentum[d]
+						+ net_boundary_flux[Model::iu + d];
+					overall_conservation_error = std::max(
+						overall_conservation_error,
+						relative_balance_error(momentum_residual,
+						                       totals_before.momentum[d],
+						                       totals_after.momentum[d],
+						                       net_boundary_flux[Model::iu + d]));
+				}
+				flux_file << "Conservation check for global timestep " << n_global_steps << ":\n";
+
+				flux_file << "Mass: \n";
+				flux_file << "  Domain change: " << totals_after.mass - totals_before.mass << '\n';
+				flux_file << "  Net boundary flux: " << net_boundary_flux[0] << '\n';
+				flux_file << "  Residual: " << mass_residual << '\n';
+				flux_file << "  Relative residual: "
+						<< relative_balance_error(mass_residual, totals_before.mass,
+						                          totals_after.mass, net_boundary_flux[0])
+						<< '\n' << '\n';
+
+				flux_file << "Momentum X-Dir: \n";
+				flux_file << "  Domain change: " << totals_after.momentum[0] - totals_before.momentum[0] << '\n';
+				flux_file << "  Net boundary flux: " << net_boundary_flux[Model::iu] << '\n';
+				flux_file << "  Residual: " << totals_after.momentum[0] - totals_before.momentum[0] + net_boundary_flux[Model::iu] << '\n';
+				flux_file << "  Relative residual: "
+						<< relative_balance_error(totals_after.momentum[0] - totals_before.momentum[0] + net_boundary_flux[Model::iu],
+						                          totals_before.momentum[0], totals_after.momentum[0], net_boundary_flux[Model::iu])
+						<< '\n' << '\n';
+
+				flux_file << "Momentum Y-Dir: \n";
+				flux_file << "  Domain change: " << totals_after.momentum[1] - totals_before.momentum[1] << '\n';
+				flux_file << "  Net boundary flux: " << net_boundary_flux[Model::iu + 1] << '\n';
+				flux_file << "  Residual: " << totals_after.momentum[1] - totals_before.momentum[1] + net_boundary_flux[Model::iu + 1] << '\n';
+				flux_file << "  Relative residual: "
+						<< relative_balance_error(totals_after.momentum[1] - totals_before.momentum[1] + net_boundary_flux[Model::iu + 1],
+						                          totals_before.momentum[1], totals_after.momentum[1], net_boundary_flux[Model::iu + 1])
+						<< '\n' << '\n';
+
+				flux_file << "Energy: \n";
+				flux_file << "  Domain change: " << totals_after.total_energy - totals_before.total_energy << '\n';
+				flux_file << "  Net boundary flux: " << net_boundary_flux[Model::ip] << '\n';
+				flux_file << "  Residual: " << totals_after	.total_energy - totals_before.total_energy + net_boundary_flux[Model::ip] << '\n';
+				flux_file << "  Relative residual: "
+						<< relative_balance_error(totals_after.total_energy - totals_before.total_energy + net_boundary_flux[Model::ip],
+						                          totals_before.total_energy, totals_after.total_energy, net_boundary_flux[Model::ip])
+						<< '\n' << '\n';
+
+				flux_file << "----------------------------------------\n";
+
+				flux_file.flush();
+			}
+
 
 			/*// otpimizing the global dt from time to time, after te --- print since it prits in the function
 			if (iterations_since_last_global_dt_optimization * last_global_dt_optimization_diff_percentage_change > 10. || iterations_since_last_global_dt_optimization > 100.) {
