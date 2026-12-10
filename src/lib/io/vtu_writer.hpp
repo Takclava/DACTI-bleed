@@ -39,6 +39,8 @@ namespace dacti::io {
 				std::array<std::vector<double>, Model::NumEq> data_p;
 				std::array<std::vector<double>, Model::NumParam> data_k;
 
+				std::vector<double> data_Mach;
+
 				std::array<std::vector<double>, NumMeta> data_meta;
 
 				std::vector<double> time;
@@ -55,6 +57,30 @@ namespace dacti::io {
 
 					cell_types.push_back(11);
 					cell_offset.push_back(cell_index + 8);
+
+					vecn_t x_center =
+						cell.get_center().template project<Integrator::NumDims>();
+
+					auto p_center = cell.get_p(x_center, cell.t);
+
+					//scalar_t vx = p_center[1];
+					//scalar_t vy = p_center[2];
+					//typename Model::vecn_t velocity = node.cell.get_velocity();
+					model::vecn_t<Model> vel;
+					for (size_t i = 0; i < Model::NumDims; ++i) {
+						vel[i] = p_center[Model::iu + i];
+					}
+					scalar_t v_norm = vel.norm();
+					scalar_t sound_speed = Model::sound_speed(p_center);
+					scalar_t mach = 0.0;
+					if (sound_speed <= 0.0) {
+						spdlog::warn("Sound speed is non-positive: {} at cell index {}", sound_speed, i);
+					}
+					else {
+						mach = v_norm / sound_speed;
+					}
+
+					data_Mach.push_back(mach);
 
 					std::array index_order = {0, 1, 3, 2, 4, 5, 7, 6};
 					for (int j = 0; j < 8; ++j) {
@@ -106,6 +132,9 @@ namespace dacti::io {
 					datasets.emplace_back(METADATA_NAMES[i], vtu11::DataSetType::CellData, 1);
 					data.emplace_back(data_meta[i]);
 				}
+
+				datasets.emplace_back("Mach",vtu11::DataSetType::CellData, 1);
+				data.emplace_back(data_Mach);
 
 				for (int i = 0; i < injections.size(); ++i) {
 					datasets.emplace_back(injection_names[i], vtu11::DataSetType::CellData, 1);
