@@ -110,6 +110,61 @@ namespace dacti::config::geometry {
 
 				polygon_to_3d_mesh(line);
 			}
+			else if (primitive_type == "polygon") {
+				const auto* vertices_node = p_tbl.get("vertices");
+
+				if (vertices_node == nullptr ||
+					!vertices_node->is_array()) {
+					throw std::runtime_error(
+						"Polygon shape requires a 'vertices' array"
+					);
+				}
+
+				const auto& vertices_array = *vertices_node->as_array();
+				const size_t n = vertices_array.size();
+
+				if (n < 3) {
+					throw std::runtime_error(
+						"Polygon must contain at least three vertices"
+					);
+				}
+
+				Eigen::MatrixXd vertices(n, 2);
+
+				for (size_t i = 0; i < n; ++i) {
+					const auto* point = vertices_array.get(i);
+
+					if (point == nullptr || !point->is_array()) {
+						throw std::runtime_error(
+							"Each polygon vertex must be an array [x, y]"
+						);
+					}
+
+					const auto& coords = *point->as_array();
+
+					if (coords.size() != 2) {
+						throw std::runtime_error(
+							"Each polygon vertex must contain exactly two coordinates"
+						);
+					}
+
+					auto x = coords.get(0)->value<double>();
+					auto y = coords.get(1)->value<double>();
+
+					if (!x || !y) {
+						throw std::runtime_error(
+							"Polygon coordinates must be numeric"
+						);
+					}
+
+					vertices(i, 0) = *x;
+					vertices(i, 1) = *y;
+				}
+
+				polygon poly{vertices};
+
+				polygon_to_3d_mesh(poly);
+			}
 			else if (primitive_type == "diamond") {
 				scalar_t a = get_entry<scalar_t>(p_tbl, "width");
 				scalar_t b = get_entry<scalar_t>(p_tbl, "height");
