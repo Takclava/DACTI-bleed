@@ -39,7 +39,8 @@ void visualize_mesh(const auto& driver) {
 		node.boundaries.enumerate([&](int dim, int dir, const std::optional<scene::boundary_t<Model>>& boundary) {
 			if(boundary) {
 				if(boundary->type == scene::boundary_t<Model>::Type::freeslip ||
-				   boundary->type == scene::boundary_t<Model>::Type::noslip) {
+				   boundary->type == scene::boundary_t<Model>::Type::noslip ||
+				   boundary->type == scene::boundary_t<Model>::Type::bleed) {
 					origins.push_back(node.cell.face_position(dim, dir).template project<3>().template to_iterable<Eigen::RowVector3d>());
 					normals.push_back(boundary->normal.template project<3>().template to_iterable<Eigen::RowVector3d>());
 					areas.push_back(node.cell.size);

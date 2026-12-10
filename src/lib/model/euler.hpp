@@ -78,6 +78,32 @@ namespace dacti::model {
 			return F;
 		}
 
+		static flux_t F(
+			const primitive_t p,
+			scalar_t u_n,
+			const vecn_t& normal)
+		{
+			flux_t F;
+
+			scalar_t ke = 0.0;
+
+			for (size_t i = 0; i < NumDims; ++i) {
+				F[iu + i] = p[0] * p[iu + i] * u_n
+						+ p[ip] * normal[i];
+
+				ke += 0.5 * p[iu + i] * p[iu + i];
+			}
+
+			F[0] = p[0] * u_n;
+
+			F[ip] = u_n * (
+				gamma / (gamma - 1.0) * p[ip]
+				+ p[0] * ke
+			);
+
+			return F;
+		}
+
 
 		static matrix_t A(const primitive_t p, const size_t dim) {
 			matrix_t A;

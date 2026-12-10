@@ -20,11 +20,13 @@ namespace dacti::config {
 		primitive_t weights_ref;
 		vecn_t vel_ref;
 		vec2_t density_ref;
+		scalar_t p_plenum_ratio;
 
 	public:
 		explicit model_dict(toml::node_view<toml::node> view) {
 			toml::table model_table = *view.as_table();
 			toml::table ref_table   = *view["reference_values"].as_table();
+			p_plenum_ratio = get_entry<scalar_t>(ref_table, "p_plenum_ratio", 1.0);
 
 			if constexpr (Model::Multiphase) {
 				prim_ref = parse_primitive_variables_multi(view["reference_values"]);
@@ -242,6 +244,22 @@ namespace dacti::config {
 				} else {
 					throw std::runtime_error {"illegal wall boundary condition"};
 				}
+			}
+
+			if(type == "bleed") {
+				const toml::table btable = *boundary_condition.as_table();
+				const scalar_t bleed_coeff = get_entry<scalar_t>(btable, "bleed_coeff");
+				const scalar_t p_plenum = get_entry<scalar_t>(
+					btable, "p_plenum", prim_ref[Model::ip] * p_plenum_ratio);
+					
+				if (!(bleed_coeff >= 0.0 && bleed_coeff <= 1.0)) {
+					spdlog::error("Config: bleed_coeff must be between 0 and 1, got {}", bleed_coeff);
+					throw std::runtime_error("Config Error: invalid bleed_coeff");
+				}
+
+				return [bleed_coeff, p_plenum](vecn_t, vecn_t n) {
+					return scene::boundary_t<Model>::bleed(n, bleed_coeff, p_plenum);
+				};
 			}
 
 			if (type == "inflow") {

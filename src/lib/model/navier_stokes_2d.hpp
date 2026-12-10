@@ -35,7 +35,6 @@ namespace dacti::model {
 		static constexpr scalar_t c_v = 718.0;
 		static constexpr scalar_t c_p = 1005.0;
 		static constexpr scalar_t R = 287.0;
-
 		static constexpr bool default_flux_solver = true;
 
 		grad_t get_grad_input(const primitive_t &p) const {
@@ -52,7 +51,8 @@ namespace dacti::model {
 				zeroGradient,
 				noslip,
 				inflow,
-				outflow
+				outflow,
+				bleed
 			} type;
 
 			scalar_t density;

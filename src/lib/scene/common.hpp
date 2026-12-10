@@ -6,6 +6,7 @@
 #include <optional>
 #include <dacti.hpp>
 #include "model/model.hpp"
+#include <spdlog/spdlog.h>
 
 namespace dacti::scene {
 
@@ -27,6 +28,7 @@ namespace dacti::scene {
 			wall,
 			freeslip,
 			noslip,
+			bleed,
 			inflow,
 			outflow,
 			dirichlet,
@@ -36,6 +38,8 @@ namespace dacti::scene {
 		primitive_t p;	
 		vecn_t normal;
 		scalar_t fade_in;
+		scalar_t bleed_coeff;
+		scalar_t p_plenum;
 		/*
 			Constructors used by the scene to set up boundary conditions
 			return values are saved into scene::face_info
@@ -54,6 +58,13 @@ namespace dacti::scene {
 
 		static boundary_t noslip(vecn_t normal) {
 			return {Type::noslip, primitive_t::Zero(), normal, 0.0};
+		}
+
+		static boundary_t bleed(vecn_t normal, scalar_t bleed_coeff, scalar_t p_plenum) {
+			if (!(bleed_coeff >= 0.0 && bleed_coeff <= 1.0)) {
+				throw std::invalid_argument("bleed_coeff has to be between 0 and 1");
+			}
+			return {Type::bleed, primitive_t::Zero(), normal, 0.0, bleed_coeff, p_plenum};
 		}
 
 		static boundary_t inflow(primitive_t p_in, scalar_t fade_in) {
@@ -92,6 +103,46 @@ namespace dacti::scene {
 				for (size_t i = 0; i < D; ++i) {
 					pb[Model::iu + i] *= -1.0;
 				}
+				return pb;
+			}
+
+			if (type == Type::bleed) {
+				primitive_t pb = p_cell;
+				vecn_t vel;
+
+				//Calculate normal velocity
+				for (size_t i = 0; i < D; ++i) {
+					vel[i] = pb[Model::iu + i];
+				}
+				double u_n = vel.dot(normal);
+
+				const scalar_t p_plenum = this->p_plenum;
+				scalar_t gamma;
+				if constexpr (Model::Multiphase) {
+					gamma = Model::gamma(p_cell[Model::ia]);
+				} else {
+					gamma = Model::gamma;
+				}
+
+				scalar_t mass_flux_sonic = bleed_coeff*p_cell[Model::ip]*
+						std::pow(gamma*p_cell[0]/p_cell[Model::ip],0.5)*std::pow(0.5*(gamma+1),-(gamma+1)/(2*(gamma-1)));
+				//from Slater Model
+				scalar_t Q_sonic = std::max(-0.59361420*std::pow(p_plenum/p_cell[Model::ip],2) +
+									0.03069346*p_plenum/p_cell[Model::ip] + 0.59799735,scalar_t{0});
+				
+				const scalar_t mass_flow_rate = Q_sonic * mass_flux_sonic;
+				const scalar_t u_n_target = mass_flow_rate / p_cell[0];
+
+				//calculate velocity of the ghost boundary cell s.t. linear interpolation leads to the
+				//pdesired velocity at the boundary
+				scalar_t u_n_ghost = 2.0 * u_n_target - u_n;
+
+				project_velocity(pb, normal);
+
+				for (size_t i = 0; i < D; ++i) {
+					pb[Model::iu + i] += u_n_ghost * normal[i];
+				}
+
 				return pb;
 			}
 
@@ -142,6 +193,55 @@ namespace dacti::scene {
 
 				flux = Model::F(cell.get_p(), pb[Model::iu + face.dim], face.dim);
 
+			} else if (type == Type::bleed) {
+				if (face.dim != 1) { //For now, reduce bleed area to x-face of cell
+					const auto p = cell.get_p();
+					flux = Model::F(p, pb[Model::iu + face.dim], face.dim);// same as freeslip wall
+				} else {
+					if (!(bleed_coeff >= 0.0 && bleed_coeff <= 1.0)) {
+							throw std::invalid_argument(
+								"bleed_coeff has to be between 0 and 1!");
+						}
+
+					const auto p = cell.get_p();
+					vecn_t velocity;
+					for (size_t i = 0; i < D; ++i)
+						velocity[i] = p[Model::iu + i];
+
+					scalar_t normal_velocity = velocity.dot(normal);
+					//normal_velocity = std::max(normal_velocity, 0.0); //only allow outflow through bleed boundary
+					
+					const scalar_t p_plenum = this->p_plenum;
+					scalar_t gamma;
+					if constexpr (Model::Multiphase) {
+						gamma = Model::gamma(p[Model::ia]);
+					} else {
+						gamma = Model::gamma;
+					}
+
+					scalar_t mass_flux_sonic = bleed_coeff*face.area()*p[Model::ip]*
+							std::pow(gamma*p[0]/p[Model::ip],0.5)*std::pow(0.5*(gamma+1),-(gamma+1)/(2*(gamma-1)));
+					//from Slater Model
+					scalar_t Q_sonic = std::max(-0.59361420*std::pow(p_plenum/p[Model::ip],2) +
+										0.03069346*p_plenum/p[Model::ip] + 0.59799735,scalar_t{0});
+					
+					const scalar_t mass_flow_rate = Q_sonic * mass_flux_sonic;
+					const scalar_t u_n_bleed = mass_flow_rate / (p[0] * face.area());
+
+					vecn_t n_out = normal;
+					if (n_out.dot(face.normal()) < 0.0)
+						n_out = -n_out;
+
+					// calculate boundary velocity only normal
+					vecn_t velocity_boundary = u_n_bleed * n_out;
+
+					auto p_boundary = p;
+					for (size_t i = 0; i < D; ++i){
+						p_boundary[Model::iu + i] = velocity_boundary[i];
+					}
+
+					flux = Model::F(p_boundary,velocity_boundary[face.dim],face.dim);
+				}
 			} else if (type == Type::noslip) {
 
 				flux = flux_t::Zero();
