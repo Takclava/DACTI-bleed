@@ -15,10 +15,18 @@ set(CMAKE_NINJA_FORCE_RESPONSE_FILE "ON" CACHE BOOL "Force Ninja to use response
 ##########
 # DACTI LIB
 ##########
-include_directories(${PROJECT_SOURCE_DIR}/src/lib)
-file(GLOB_RECURSE LIB_SRC src/lib/*.cpp)
-add_library(dacti ${LIB_SRC})
-target_compile_features(dacti PUBLIC cxx_std_20)
+# include_directories(${PROJECT_SOURCE_DIR}/src/lib)
+# file(GLOB_RECURSE LIB_SRC src/lib/*.cpp)
+# add_library(dacti ${LIB_SRC})
+# target_compile_features(dacti PUBLIC cxx_std_20)
+
+add_library(dacti INTERFACE)
+
+target_include_directories(dacti INTERFACE
+    ${PROJECT_SOURCE_DIR}/src/lib
+)
+
+target_compile_features(dacti INTERFACE cxx_std_20)
 
 ##########
 # LOCAL LIBS
@@ -64,7 +72,7 @@ set(LIBS ${LIBS}
 ##########
 # LINK LIBS
 ##########
-target_link_libraries(dacti ${LIBS})
+target_link_libraries(dacti INTERFACE ${LIBS})
 
 ##########
 # EXAMPLES
@@ -91,6 +99,11 @@ file(GLOB_RECURSE EXAMPLE_FILES src/examples/*.cpp)
 # add example for each .cpp file in EXAMPLE_FILES
 foreach(example_file ${EXAMPLE_FILES})
     get_filename_component(example_name ${example_file} NAME_WE)
-    add_executable(${example_name} ${example_file})
+    
+	if(example_name STREQUAL "dacti")
+        set(example_name "dacti_example")
+    endif()
+
+	add_executable(${example_name} ${example_file})
     link_example(${example_name})
 endforeach()
